@@ -10,6 +10,84 @@ static int get_mode_from_keylen(Py_ssize_t key_len, AES_Mode_t *mode) {
     return 0;
 }
 
+/*
+ * New bytes object holding a copy of data, for a cipher to work on in place.
+ *
+ * PyBytes_FromStringAndSize(data, len) must not be used for this: for len 1 it
+ * returns CPython's cached single-byte object and for len 0 the shared empty
+ * one, so ciphering it in place would change b'x' (or b'') for the whole
+ * interpreter. Uninitialised storage of len > 0 is always a fresh object.
+ *
+ * *buf gets the writable copy, or NULL for len 0: the result is then the shared
+ * empty bytes, which must not be written to. The C core never touches the
+ * buffer at length 0, and GCM takes NULL as "no data".
+ *
+ * The copy is word aligned (see words_get() below): a bytes object's data sits
+ * at a word multiple (offset 16 on 32-bit, 32 on 64-bit) of a block CPython's
+ * allocators align to 8 or 16 bytes. Refuse rather than misread if not.
+ */
+static int is_word_aligned(const void *p) {
+    return ((uintptr_t)p % sizeof(uint32_t)) == 0;
+}
+
+static PyObject* new_bytes_copy(const char *data, Py_ssize_t len, uint32_t **buf) {
+    PyObject *out = PyBytes_FromStringAndSize(NULL, len);
+    if (!out) return NULL;
+    if (len == 0) {
+        *buf = NULL;
+        return out;
+    }
+    if (!is_word_aligned(PyBytes_AS_STRING(out))) {
+        Py_DECREF(out);
+        PyErr_SetString(PyExc_SystemError, "bytes storage is not 4-byte aligned");
+        return NULL;
+    }
+    memcpy(PyBytes_AS_STRING(out), data, (size_t)len);
+    *buf = (uint32_t*)PyBytes_AS_STRING(out);
+    return out;
+}
+
+/*
+ * The C core reads and writes data as 32-bit words (AES_Block_t), which must
+ * be 4-byte aligned: the ARM926EJ-S (ARMv5) target silently loads rotated words
+ * and stores to the rounded-down address otherwise. A caller's buffer can start
+ * anywhere: memoryview(bytearray(33))[1:], a bytearray after del ba[0], or a
+ * ctypes array at an offset, which "y#" takes as a read-only bytes-like object.
+ *
+ * words_get() gives the core p itself when it is aligned (or empty), else an
+ * aligned copy. words_put() ends it: a copy is written back to p when
+ * write_back is set, then freed. Key, IV, AAD and tags are only read byte-wise
+ * (memcpy, memcmp, uint8_t) and need neither.
+ */
+static int words_get(const void *p, Py_ssize_t len, uint32_t **words) {
+    if (len == 0 || is_word_aligned(p)) {
+        *words = (uint32_t*)p;
+        return 0;
+    }
+    /* PyMem_Malloc() memory is aligned to 8 or 16 bytes. */
+    *words = PyMem_Malloc((size_t)len);
+    if (!*words) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    memcpy(*words, p, (size_t)len);
+    return 0;
+}
+
+static void words_put(void *p, Py_ssize_t len, uint32_t *words, int write_back) {
+    if ((void*)words == p) return;
+    if (write_back) memcpy(p, words, (size_t)len);
+    PyMem_Free(words);
+}
+
+/* GCM tag lengths NIST SP 800-38D allows: 12 to 16 bytes, and 4 or 8 bytes
+ * for the applications of its Appendix C. */
+static int check_gcm_tag_len(Py_ssize_t tag_len) {
+    if (tag_len == 4 || tag_len == 8 || (tag_len >= 12 && tag_len <= 16)) return 1;
+    PyErr_SetString(PyExc_ValueError, "GCM tag must be 4, 8 or 12 to 16 bytes long");
+    return 0;
+}
+
 // -----------------------------------------------------------------------------
 // AES_ECB
 // -----------------------------------------------------------------------------
@@ -37,9 +115,10 @@ static PyObject* AES_ECB_encrypt(AES_ECBObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
-    AES_ECB_Encrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len);
+    AES_ECB_Encrypt(&self->ctx, buf, (uint32_t)data_len);
     return out;
 }
 
@@ -51,9 +130,10 @@ static PyObject* AES_ECB_decrypt(AES_ECBObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
-    AES_ECB_Decrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len);
+    AES_ECB_Decrypt(&self->ctx, buf, (uint32_t)data_len);
     return out;
 }
 
@@ -65,7 +145,10 @@ static PyObject* AES_ECB_encrypt_into(AES_ECBObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    AES_ECB_Encrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len);
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
+    AES_ECB_Encrypt(&self->ctx, words, (uint32_t)buf.len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 }
@@ -78,7 +161,10 @@ static PyObject* AES_ECB_decrypt_into(AES_ECBObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    AES_ECB_Decrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len);
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
+    AES_ECB_Decrypt(&self->ctx, words, (uint32_t)buf.len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 }
@@ -144,9 +230,10 @@ static PyObject* AES_CBC_encrypt(AES_CBCObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
-    AES_CBC_Encrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len);
+    AES_CBC_Encrypt(&self->ctx, buf, (uint32_t)data_len);
     return out;
 }
 
@@ -158,9 +245,10 @@ static PyObject* AES_CBC_decrypt(AES_CBCObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
-    AES_CBC_Decrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len);
+    AES_CBC_Decrypt(&self->ctx, buf, (uint32_t)data_len);
     return out;
 }
 
@@ -172,7 +260,10 @@ static PyObject* AES_CBC_encrypt_into(AES_CBCObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    AES_CBC_Encrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len);
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
+    AES_CBC_Encrypt(&self->ctx, words, (uint32_t)buf.len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 }
@@ -185,7 +276,10 @@ static PyObject* AES_CBC_decrypt_into(AES_CBCObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Data length must be a multiple of 16 bytes");
         return NULL;
     }
-    AES_CBC_Decrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len);
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
+    AES_CBC_Decrypt(&self->ctx, words, (uint32_t)buf.len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 }
@@ -269,16 +363,20 @@ static PyObject* AES_CTR_crypt(AES_CTRObject *self, PyObject *args) {
     const char *data;
     Py_ssize_t data_len;
     if (!PyArg_ParseTuple(args, "y#", &data, &data_len)) return NULL;
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
-    AES_CTR_Crypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len);
+    AES_CTR_Crypt(&self->ctx, buf, (uint32_t)data_len);
     return out;
 }
 
 static PyObject* AES_CTR_crypt_into(AES_CTRObject *self, PyObject *args) {
     Py_buffer buf;
     if (!PyArg_ParseTuple(args, "w*", &buf)) return NULL;
-    AES_CTR_Crypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len);
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
+    AES_CTR_Crypt(&self->ctx, words, (uint32_t)buf.len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 }
@@ -342,12 +440,15 @@ static PyObject* AES_GCM_encrypt(AES_GCMObject *self, PyObject *args, PyObject *
     int tag_len = 16;
     static char *kwlist[] = {"data", "aad", "tag_len", NULL};
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "y#|y#i", kwlist, &data, &data_len, &aad, &aad_len, &tag_len)) return NULL;
+    if (!check_gcm_tag_len(tag_len)) return NULL;
 
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
+    if (!out) return NULL;
     PyObject *tag = PyBytes_FromStringAndSize(NULL, tag_len);
-    if (!out || !tag) { Py_XDECREF(out); Py_XDECREF(tag); return NULL; }
+    if (!tag) { Py_DECREF(out); return NULL; }
 
-    AES_GCM_Encrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len,
+    AES_GCM_Encrypt(&self->ctx, buf, (uint32_t)data_len,
                           (const uint8_t*)aad, (uint32_t)aad_len,
                           (uint8_t*)PyBytes_AS_STRING(tag), (uint8_t)tag_len);
 
@@ -361,11 +462,13 @@ static PyObject* AES_GCM_decrypt(AES_GCMObject *self, PyObject *args, PyObject *
     Py_ssize_t data_len, aad_len = 0, tag_len;
     static char *kwlist[] = {"data", "tag", "aad", NULL};
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "y#y#|y#", kwlist, &data, &data_len, &tag, &tag_len, &aad, &aad_len)) return NULL;
+    if (!check_gcm_tag_len(tag_len)) return NULL;
 
-    PyObject *out = PyBytes_FromStringAndSize(data, data_len);
+    uint32_t *buf;
+    PyObject *out = new_bytes_copy(data, data_len, &buf);
     if (!out) return NULL;
 
-    bool ok = AES_GCM_Decrypt(&self->ctx, (uint32_t*)PyBytes_AS_STRING(out), (uint32_t)data_len,
+    bool ok = AES_GCM_Decrypt(&self->ctx, buf, (uint32_t)data_len,
                                     (const uint8_t*)aad, (uint32_t)aad_len,
                                     (const uint8_t*)tag, (uint8_t)tag_len);
     if (!ok) {
@@ -383,13 +486,17 @@ static PyObject* AES_GCM_encrypt_into(AES_GCMObject *self, PyObject *args, PyObj
     int tag_len = 16;
     static char *kwlist[] = {"data", "aad", "tag_len", NULL};
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "w*|y#i", kwlist, &buf, &aad, &aad_len, &tag_len)) return NULL;
+    if (!check_gcm_tag_len(tag_len)) { PyBuffer_Release(&buf); return NULL; }
 
     PyObject *tag = PyBytes_FromStringAndSize(NULL, tag_len);
     if (!tag) { PyBuffer_Release(&buf); return NULL; }
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { Py_DECREF(tag); PyBuffer_Release(&buf); return NULL; }
 
-    AES_GCM_Encrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len,
+    AES_GCM_Encrypt(&self->ctx, words, (uint32_t)buf.len,
                           (const uint8_t*)aad, (uint32_t)aad_len,
                           (uint8_t*)PyBytes_AS_STRING(tag), (uint8_t)tag_len);
+    words_put(buf.buf, buf.len, words, 1);
     PyBuffer_Release(&buf);
     return tag;
 }
@@ -400,10 +507,15 @@ static PyObject* AES_GCM_decrypt_into(AES_GCMObject *self, PyObject *args, PyObj
     Py_ssize_t aad_len = 0, tag_len;
     static char *kwlist[] = {"data", "tag", "aad", NULL};
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "w*y#|y#", kwlist, &buf, &tag, &tag_len, &aad, &aad_len)) return NULL;
+    if (!check_gcm_tag_len(tag_len)) { PyBuffer_Release(&buf); return NULL; }
+    uint32_t *words;
+    if (words_get(buf.buf, buf.len, &words) < 0) { PyBuffer_Release(&buf); return NULL; }
 
-    bool ok = AES_GCM_Decrypt(&self->ctx, (uint32_t*)buf.buf, (uint32_t)buf.len,
+    bool ok = AES_GCM_Decrypt(&self->ctx, words, (uint32_t)buf.len,
                                     (const uint8_t*)aad, (uint32_t)aad_len,
                                     (const uint8_t*)tag, (uint8_t)tag_len);
+    /* A refused message leaves the caller's buffer as it was. */
+    words_put(buf.buf, buf.len, words, ok);
     PyBuffer_Release(&buf);
     if (!ok) {
         PyErr_SetString(PyExc_ValueError, "GCM authentication failed");
@@ -458,11 +570,19 @@ static PyObject* AES_CMAC_cmac(AES_CMACObject *self, PyObject *args, PyObject *k
     int mac_len = 16;
     static char *kwlist[] = {"data", "mac_len", NULL};
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "y#|i", kwlist, &data, &data_len, &mac_len)) return NULL;
+    /* Truncated MACs are common (EnOcean uses 4 bytes); the core writes at most 16. */
+    if (mac_len < 1 || mac_len > 16) {
+        PyErr_SetString(PyExc_ValueError, "MAC length must be 1 to 16 bytes");
+        return NULL;
+    }
 
     PyObject *out = PyBytes_FromStringAndSize(NULL, mac_len);
     if (!out) return NULL;
+    uint32_t *words;
+    if (words_get(data, data_len, &words) < 0) { Py_DECREF(out); return NULL; }
 
-    AES_CMAC(&self->ctx, (const uint32_t*)data, (uint32_t)data_len, (uint8_t*)PyBytes_AS_STRING(out), (uint_fast8_t)mac_len);
+    AES_CMAC(&self->ctx, words, (uint32_t)data_len, (uint8_t*)PyBytes_AS_STRING(out), (uint_fast8_t)mac_len);
+    words_put((void*)data, data_len, words, 0);
     return out;
 }
 

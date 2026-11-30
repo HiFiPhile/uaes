@@ -2,6 +2,12 @@ import os
 import uaes
 
 try:
+    import ctypes
+    HAS_CTYPES = True
+except ImportError:
+    HAS_CTYPES = False
+
+try:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives import cmac
     from cryptography.hazmat.backends import default_backend
@@ -435,7 +441,326 @@ def run_into_tests():
     if passed != total:
         exit(1)
 
+# ==============================================================================
+# SHARED BYTES OBJECTS (0- and 1-byte data)
+# ==============================================================================
+
+# CPython hands out one shared object for b'' and one cached object per 1-byte
+# value. A method that copies its input with PyBytes_FromStringAndSize(data, len)
+# and then ciphers that copy in place writes into the shared object: bytes([0x78])
+# stops reading b'x' for the whole interpreter, and a second call with the same
+# key and IV sees a different input. Results are compared through .hex() and
+# ints, which read the content rather than going through those cached objects.
+
+SHARED_KEY = bytes(range(16))
+SHARED_CTR_IV = bytes(range(16, 32))
+SHARED_GCM_IV = bytes(range(32, 44))
+SHARED_AAD = b'h'
+
+def assert_one_byte_objects_intact():
+    for b in range(256):
+        assert bytes([b])[0] == b, f"bytes([{b:#04x}]) now reads {bytes([b]).hex()}"
+
+def shared_ctr_one_byte():
+    keystream = bytearray(1)
+    uaes.AES_CTR(key=SHARED_KEY, iv=SHARED_CTR_IV).crypt_into(keystream)
+    # A zero keystream byte would make a write-through invisible.
+    assert keystream[0] != 0, "test key/IV give a zero keystream byte"
+
+    for b in range(256):
+        c = b ^ keystream[0]
+        for _ in range(3):
+            out = uaes.AES_CTR(key=SHARED_KEY, iv=SHARED_CTR_IV).crypt(bytes([b]))
+            assert out.hex() == f"{c:02x}", f"crypt(bytes([{b:#04x}])) gave {out.hex()}, expected {c:02x}"
+        assert bytes([b])[0] == b, f"crypt changed bytes([{b:#04x}]) to {bytes([b]).hex()}"
+    assert_one_byte_objects_intact()
+
+def shared_gcm_one_byte():
+    for b in range(256):
+        ref = bytearray([b])
+        ref_tag = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).encrypt_into(ref, aad=SHARED_AAD)
+        c = ref[0]
+        assert c != b, "test key/IV give a zero keystream byte"
+
+        for _ in range(3):
+            ct, tag = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).encrypt(bytes([b]), aad=SHARED_AAD)
+            assert ct.hex() == ref.hex(), f"encrypt(bytes([{b:#04x}])) gave {ct.hex()}, expected {ref.hex()}"
+            assert tag == ref_tag, f"encrypt(bytes([{b:#04x}])) gave tag {tag.hex()}, expected {ref_tag.hex()}"
+        assert bytes([b])[0] == b, f"encrypt changed bytes([{b:#04x}]) to {bytes([b]).hex()}"
+
+        for _ in range(3):
+            pt = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).decrypt(bytes([c]), ref_tag, aad=SHARED_AAD)
+            assert pt.hex() == f"{b:02x}", f"decrypt(bytes([{c:#04x}])) gave {pt.hex()}, expected {b:02x}"
+        assert bytes([c])[0] == c, f"decrypt changed bytes([{c:#04x}]) to {bytes([c]).hex()}"
+    assert_one_byte_objects_intact()
+
+def shared_ecb_cbc_empty():
+    for _ in range(3):
+        assert uaes.AES_ECB(key=SHARED_KEY).encrypt(b'') == b'', "ECB encrypt(b'') not empty"
+        assert uaes.AES_ECB(key=SHARED_KEY).decrypt(b'') == b'', "ECB decrypt(b'') not empty"
+        assert uaes.AES_CBC(key=SHARED_KEY, iv=SHARED_CTR_IV).encrypt(b'') == b'', "CBC encrypt(b'') not empty"
+        assert uaes.AES_CBC(key=SHARED_KEY, iv=SHARED_CTR_IV).decrypt(b'') == b'', "CBC decrypt(b'') not empty"
+    assert len(b'') == 0
+
+def shared_ctr_empty():
+    block = bytes(range(16))
+    expected = uaes.AES_CTR(key=SHARED_KEY, iv=SHARED_CTR_IV).crypt(block)
+    ctx = uaes.AES_CTR(key=SHARED_KEY, iv=SHARED_CTR_IV)
+    for _ in range(3):
+        assert ctx.crypt(b'') == b'', "crypt(b'') not empty"
+    # Empty data must not use up keystream.
+    assert ctx.crypt(block) == expected, "crypt(b'') moved the counter"
+    assert len(b'') == 0
+
+def shared_gcm_empty():
+    # NIST GCM test case 1: zero key, zero IV, no plaintext, no AAD.
+    nist_tag = bytes.fromhex("58e2fccefa7e3061367f1d57a4e7455a")
+    for _ in range(3):
+        ct, tag = uaes.AES_GCM(key=bytes(16), iv=bytes(12)).encrypt(b'')
+        assert ct == b'' and tag == nist_tag, f"encrypt(b'') gave ({ct.hex()}, {tag.hex()})"
+        pt = uaes.AES_GCM(key=bytes(16), iv=bytes(12)).decrypt(b'', nist_tag)
+        assert pt == b'', "decrypt(b'') not empty"
+
+    ref_tag = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).encrypt_into(bytearray(), aad=SHARED_AAD)
+    for _ in range(3):
+        ct, tag = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).encrypt(b'', aad=SHARED_AAD)
+        assert ct == b'' and tag == ref_tag, f"encrypt(b'', aad) gave ({ct.hex()}, {tag.hex()})"
+        pt = uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).decrypt(b'', ref_tag, aad=SHARED_AAD)
+        assert pt == b'', "decrypt(b'', aad) not empty"
+
+    # The tag is still checked when there is no data.
+    try:
+        uaes.AES_GCM(key=SHARED_KEY, iv=SHARED_GCM_IV).decrypt(b'', bytes(16), aad=SHARED_AAD)
+        assert False, "Should raise ValueError for bad tag"
+    except ValueError:
+        pass
+    assert len(b'') == 0
+
+def run_cases(cases, what):
+    passed = 0
+
+    for name, case in cases:
+        try:
+            case()
+            print(f"[PASS] {name}")
+            passed += 1
+        except Exception as e:
+            print(f"[FAIL] {name}: {e}")
+
+    print(f"Passed {passed} / {len(cases)} {what} tests.")
+    if passed != len(cases):
+        exit(1)
+
+def run_shared_bytes_tests():
+    """encrypt/decrypt/crypt of 0- and 1-byte data must leave CPython's shared bytes objects alone."""
+    run_cases([
+        ("SHARED_CTR_1B", shared_ctr_one_byte),
+        ("SHARED_GCM_1B", shared_gcm_one_byte),
+        ("SHARED_ECB_CBC_0B", shared_ecb_cbc_empty),
+        ("SHARED_CTR_0B", shared_ctr_empty),
+        ("SHARED_GCM_0B", shared_gcm_empty),
+    ], "shared bytes")
+
+# ==============================================================================
+# TAG AND MAC LENGTHS
+# ==============================================================================
+
+# GCM tags must be 4, 8 or 12 to 16 bytes (NIST SP 800-38D, with its Appendix C
+# for 4 and 8). An empty tag used to authenticate anything, and a tag_len out of
+# range returned uninitialised bytes. CMAC MACs may be truncated to 1..16 bytes.
+
+GCM_TAG_LENS_OK = [4, 8, 12, 13, 14, 15, 16]
+GCM_TAG_LENS_BAD = [0, 1, 7, 9, 11, 17]
+GCM_PT = bytes(range(37))
+
+def expect_value_error(call, what):
+    try:
+        call()
+    except ValueError:
+        return
+    raise AssertionError(f"{what} should raise ValueError")
+
+def gcm(key=SHARED_KEY, iv=SHARED_GCM_IV):
+    return uaes.AES_GCM(key=key, iv=iv)
+
+def gcm_tag_lengths_allowed():
+    ct, full_tag = gcm().encrypt(GCM_PT, aad=SHARED_AAD)
+    for n in GCM_TAG_LENS_OK:
+        ct_n, tag = gcm().encrypt(GCM_PT, aad=SHARED_AAD, tag_len=n)
+        assert ct_n == ct and tag == full_tag[:n], f"encrypt tag_len={n} gave tag {tag.hex()}"
+        buf = bytearray(GCM_PT)
+        tag_into = gcm().encrypt_into(buf, aad=SHARED_AAD, tag_len=n)
+        assert buf == ct and tag_into == full_tag[:n], f"encrypt_into tag_len={n} gave tag {tag_into.hex()}"
+
+        assert gcm().decrypt(ct, tag, aad=SHARED_AAD) == GCM_PT, f"decrypt with a {n}-byte tag"
+        gcm().decrypt_into(buf, tag, aad=SHARED_AAD)
+        assert buf == GCM_PT, f"decrypt_into with a {n}-byte tag"
+
+        wrong = bytes([tag[0] ^ 1]) + tag[1:]
+        expect_value_error(lambda: gcm().decrypt(ct, wrong, aad=SHARED_AAD), f"decrypt with a wrong {n}-byte tag")
+
+def gcm_tag_lengths_refused():
+    ct, full_tag = gcm().encrypt(GCM_PT, aad=SHARED_AAD)
+    for n in GCM_TAG_LENS_BAD + [-1, 256]:
+        expect_value_error(lambda: gcm().encrypt(GCM_PT, aad=SHARED_AAD, tag_len=n), f"encrypt tag_len={n}")
+        buf = bytearray(GCM_PT)
+        expect_value_error(lambda: gcm().encrypt_into(buf, aad=SHARED_AAD, tag_len=n), f"encrypt_into tag_len={n}")
+        assert buf == GCM_PT, f"refused encrypt_into tag_len={n} changed the buffer"
+
+    for n in GCM_TAG_LENS_BAD:
+        # The start of the right tag (or all of it and one byte more): a short
+        # one used to pass, comparing only its own length.
+        tag = (full_tag + b'\x00')[:n]
+        expect_value_error(lambda: gcm().decrypt(ct, tag, aad=SHARED_AAD), f"decrypt with a {n}-byte tag")
+        buf = bytearray(ct)
+        expect_value_error(lambda: gcm().decrypt_into(buf, tag, aad=SHARED_AAD), f"decrypt_into with a {n}-byte tag")
+        assert buf == ct, f"refused decrypt_into with a {n}-byte tag changed the buffer"
+
+def cmac_mac_lengths():
+    v = next(v for v in NIST_VECTORS if v['name'] == "NIST_CMAC_128")
+    ctx = uaes.AES_CMAC(key=v['key'])
+    for n in range(1, 17):
+        mac = ctx.cmac(v['pt'], mac_len=n)
+        assert mac == v['tag'][:n], f"mac_len={n} gave {mac.hex()}, expected {v['tag'][:n].hex()}"
+    for n in [0, 17, -1, 256]:
+        expect_value_error(lambda: ctx.cmac(v['pt'], mac_len=n), f"cmac mac_len={n}")
+
+def run_length_tests():
+    run_cases([
+        ("GCM_TAG_LEN_ALLOWED", gcm_tag_lengths_allowed),
+        ("GCM_TAG_LEN_REFUSED", gcm_tag_lengths_refused),
+        ("CMAC_MAC_LEN", cmac_mac_lengths),
+    ], "tag/MAC length")
+
+# ==============================================================================
+# UNALIGNED BUFFERS
+# ==============================================================================
+
+# The C core works on data as 32-bit words. On ARMv5 (ARM926EJ-S) an unaligned
+# word access silently loads rotated data and stores to the rounded-down
+# address, so uaes must give the core aligned memory whatever the caller passes.
+# On x86 these tests check the results and the guard bytes around the buffer;
+# a build with -fsanitize=alignment also catches any misaligned access.
+
+GUARD = 0xA5
+
+def address(buf):
+    return ctypes.addressof(ctypes.c_char.from_buffer(buf))
+
+def guarded(data, offset):
+    """A bytearray holding `data` at `offset` (1..3) bytes past a word boundary, guard bytes either side, and where it starts."""
+    backing = bytearray([GUARD]) * (len(data) + 12)
+    start = 4 + (offset - address(backing)) % 4
+    backing[start:start + len(data)] = data
+    return backing, start
+
+def readonly_at(data, offset):
+    """`data` in a ctypes array `offset` bytes past a word boundary: "y#" takes it as a read-only bytes-like object."""
+    backing, start = guarded(data, offset)
+    return (ctypes.c_char * len(data)).from_buffer(backing, start)
+
+def check_into_on(buf, mode, pt):
+    """Run `mode`'s *_into methods on `buf` (holding `pt`) against the bytes-returning methods."""
+    key, aad = SHARED_KEY, SHARED_AAD
+    if mode == 'ECB':
+        ct = uaes.AES_ECB(key=key).encrypt(pt)
+        uaes.AES_ECB(key=key).encrypt_into(buf)
+        assert bytes(buf) == ct, f"encrypt_into gave {bytes(buf).hex()}, expected {ct.hex()}"
+        uaes.AES_ECB(key=key).decrypt_into(buf)
+    elif mode == 'CBC':
+        ct = uaes.AES_CBC(key=key, iv=SHARED_CTR_IV).encrypt(pt)
+        uaes.AES_CBC(key=key, iv=SHARED_CTR_IV).encrypt_into(buf)
+        assert bytes(buf) == ct, f"encrypt_into gave {bytes(buf).hex()}, expected {ct.hex()}"
+        uaes.AES_CBC(key=key, iv=SHARED_CTR_IV).decrypt_into(buf)
+    elif mode == 'CTR':
+        ct = uaes.AES_CTR(key=key, iv=SHARED_CTR_IV).crypt(pt)
+        uaes.AES_CTR(key=key, iv=SHARED_CTR_IV).crypt_into(buf)
+        assert bytes(buf) == ct, f"crypt_into gave {bytes(buf).hex()}, expected {ct.hex()}"
+        uaes.AES_CTR(key=key, iv=SHARED_CTR_IV).crypt_into(buf)
+    elif mode == 'GCM':
+        ct, tag = gcm().encrypt(pt, aad=aad)
+        tag_into = gcm().encrypt_into(buf, aad=aad)
+        assert bytes(buf) == ct, f"encrypt_into gave {bytes(buf).hex()}, expected {ct.hex()}"
+        assert tag_into == tag, f"encrypt_into gave tag {tag_into.hex()}, expected {tag.hex()}"
+        expect_value_error(lambda: gcm().decrypt_into(buf, bytes(16), aad=aad), "decrypt_into with a wrong tag")
+        assert bytes(buf) == ct, "refused decrypt_into changed the buffer"
+        gcm().decrypt_into(buf, tag, aad=aad)
+    assert bytes(buf) == pt, f"decrypt gave {bytes(buf).hex()}, expected {pt.hex()}"
+
+def unaligned_into():
+    sizes = {'ECB': (16, 48), 'CBC': (16, 48), 'CTR': (1, 16, 33, 61), 'GCM': (0, 1, 16, 33, 61)}
+    for mode, lengths in sizes.items():
+        for n in lengths:
+            pt = bytes((i * 7 + n) & 0xFF for i in range(n))
+            for offset in (1, 2, 3):
+                backing, start = guarded(pt, offset)
+                view = memoryview(backing)[start:start + n]
+                assert n == 0 or address(view) % 4 == offset
+                try:
+                    check_into_on(view, mode, pt)
+                except AssertionError as e:
+                    raise AssertionError(f"{mode} {n} bytes at +{offset}: {e}") from None
+                assert set(backing[:start]) == {GUARD} and set(backing[start + n:]) == {GUARD}, \
+                    f"{mode} {n} bytes at +{offset} wrote outside the buffer"
+
+            # A bytearray whose start moved up after deleting its first byte.
+            ba = bytearray(b'\x00') + pt
+            del ba[0]
+            check_into_on(ba, mode, pt)
+
+def unaligned_readonly():
+    key, ctr_iv, gcm_iv = SHARED_KEY, SHARED_CTR_IV, SHARED_GCM_IV
+    aad = bytes(range(100, 133))
+    for offset in (1, 2, 3):
+        ro = lambda data: readonly_at(data, offset)
+        for n in (0, 1, 16, 17, 32, 61):
+            msg = bytes((i * 11 + n) & 0xFF for i in range(n))
+
+            # CMAC reads its input in place, as words.
+            for mac_len in (4, 16):
+                mac = uaes.AES_CMAC(key=ro(key)).cmac(ro(msg), mac_len=mac_len)
+                assert mac == uaes.AES_CMAC(key=key).cmac(msg, mac_len=mac_len), f"cmac of {n} bytes at +{offset}"
+
+            ctx = uaes.AES_CTR(key=ro(key))
+            ctx.set_iv(ro(ctr_iv))
+            assert ctx.crypt(ro(msg)) == uaes.AES_CTR(key=key, iv=ctr_iv).crypt(msg), f"CTR crypt of {n} bytes at +{offset}"
+
+            ct, tag = gcm().encrypt(msg, aad=aad)
+            assert gcm(ro(key), ro(gcm_iv)).encrypt(ro(msg), aad=ro(aad)) == (ct, tag), f"GCM encrypt of {n} bytes at +{offset}"
+            ctx = uaes.AES_GCM(key=ro(key))
+            ctx.set_iv(ro(gcm_iv))
+            assert ctx.decrypt(ro(ct), ro(tag), aad=ro(aad)) == msg, f"GCM decrypt of {n} bytes at +{offset}"
+            buf = bytearray(ct)
+            gcm().decrypt_into(buf, ro(tag), aad=ro(aad))
+            assert buf == msg, f"GCM decrypt_into with tag and aad at +{offset}"
+
+        for n in (16, 48):
+            msg = bytes((i * 13 + n) & 0xFF for i in range(n))
+            ct = uaes.AES_ECB(key=key).encrypt(msg)
+            assert uaes.AES_ECB(key=ro(key)).encrypt(ro(msg)) == ct, f"ECB encrypt of {n} bytes at +{offset}"
+            assert uaes.AES_ECB(key=ro(key)).decrypt(ro(ct)) == msg, f"ECB decrypt of {n} bytes at +{offset}"
+            ct = uaes.AES_CBC(key=key, iv=ctr_iv).encrypt(msg)
+            assert uaes.AES_CBC(key=ro(key), iv=ro(ctr_iv)).encrypt(ro(msg)) == ct, f"CBC encrypt of {n} bytes at +{offset}"
+            ctx = uaes.AES_CBC(key=ro(key))
+            ctx.set_iv(ro(ctr_iv))
+            assert ctx.decrypt(ro(ct)) == msg, f"CBC decrypt of {n} bytes at +{offset}"
+
+def run_unaligned_tests():
+    if not HAS_CTYPES:
+        print("Skipped unaligned buffer tests (no ctypes).")
+        return
+    run_cases([
+        ("UNALIGNED_INTO", unaligned_into),
+        ("UNALIGNED_READONLY", unaligned_readonly),
+    ], "unaligned buffer")
+
 if __name__ == '__main__':
     run_tests()
     print()
     run_into_tests()
+    print()
+    run_shared_bytes_tests()
+    print()
+    run_length_tests()
+    print()
+    run_unaligned_tests()

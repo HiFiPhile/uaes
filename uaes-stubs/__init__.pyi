@@ -180,8 +180,10 @@ class AES_GCM:
 
         :param data: The plaintext to encrypt.
         :param aad: Additional Authenticated Data (AAD), verified but not encrypted.
-        :param tag_len: The length of the authentication tag to generate.
+        :param tag_len: The length of the authentication tag to generate: 4, 8, or 12 to 16 bytes
+                        (NIST SP 800-38D).
         :return: A tuple of (ciphertext, tag).
+        :raises ValueError: If tag_len is not an allowed length.
         """
         ...
 
@@ -190,10 +192,10 @@ class AES_GCM:
         Decrypt and verify data using AES GCM mode.
 
         :param data: The ciphertext to decrypt.
-        :param tag: The authentication tag to verify.
+        :param tag: The authentication tag to verify: 4, 8, or 12 to 16 bytes (NIST SP 800-38D).
         :param aad: Additional Authenticated Data (AAD) to verify.
         :return: The decrypted plaintext.
-        :raises ValueError: If the authentication tag verification fails.
+        :raises ValueError: If the tag length is not allowed or the tag verification fails.
         """
         ...
 
@@ -211,8 +213,10 @@ class AES_GCM:
 
         :param data: Writable buffer to encrypt in-place.
         :param aad: Additional Authenticated Data (AAD).
-        :param tag_len: The length of the authentication tag.
+        :param tag_len: The length of the authentication tag: 4, 8, or 12 to 16 bytes
+                        (NIST SP 800-38D).
         :return: The authentication tag.
+        :raises ValueError: If tag_len is not an allowed length.
         """
         ...
 
@@ -221,9 +225,10 @@ class AES_GCM:
         Decrypt buffer in-place using AES GCM mode and verify the tag.
 
         :param data: Writable buffer to decrypt in-place.
-        :param tag: The authentication tag to verify.
+        :param tag: The authentication tag to verify: 4, 8, or 12 to 16 bytes (NIST SP 800-38D).
         :param aad: Additional Authenticated Data (AAD).
-        :raises ValueError: If the authentication tag verification fails.
+        :raises ValueError: If the tag length is not allowed or the tag verification fails;
+                            the buffer is then left unchanged.
         """
         ...
 
@@ -246,7 +251,9 @@ class AES_CMAC:
         Calculate the CMAC tag for the given data.
 
         :param data: The input message to authenticate.
-        :param mac_len: The length of the MAC to generate.
+        :param mac_len: The length of the MAC to generate, 1 to 16 bytes (a truncated MAC
+                        is the first mac_len bytes of the full one).
         :return: The generated MAC tag.
+        :raises ValueError: If mac_len is not 1 to 16.
         """
         ...
